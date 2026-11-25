@@ -8,6 +8,7 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
+import android.util.Log
 import moe.shizuku.server.IShizukuService
 import rikka.shizuku.Shizuku
 import rikka.shizuku.ShizukuBinderWrapper
@@ -20,29 +21,30 @@ import java.util.Locale
  * PNG into Pictures/AndroidAuto.
  *
  * Build-specific reality (S23 Ultra, One UI / Android 16, verified 25 Nov 2026):
- * `screencap -d <logical id>` REJECTS ids 0/1/2 ("Display Id '0' is not valid").
- * This build's -d only accepts 64-bit stable display ids from
- * `dumpsys SurfaceFlinger --display-id`. So the engine does not guess ids at
- * all: `screencap -a` captures EVERY active display (physical and virtual) in
- * one call into /data/local/tmp (shell's own scratch), each file is read back
- * and validated, and the folder is cleaned up. The car screen is landscape,
- * the phone screen is portrait, which separates them cleanly.
+ * `screencap -d` REJECTS small logical ids ("Display Id '0' is not valid"); it
+ * accepts the 64-bit STABLE ids listed by `dumpsys SurfaceFlinger --display-id`.
+ * So: parse that list, screencap each non-primary display by stable id, and
+ * keep the landscape one (the car screen). Every attempt is logged and
+ * reported to the UI so a failed car test is diagnosable without adb.
  */
 object CaptureEngine {
 
     const val FOLDER = "Pictures/AndroidAuto"
-    private const val TMP_DIR = "/data/local/tmp/aashot"
+    private const val TAG = "AAShot"
 
     data class Snapshot(val shizukuRunning: Boolean, val hasPermission: Boolean, val displayCount: Int)
 
-    data class Saved(val label: String, val uri: Uri, val width: Int, val height: Int, val png: ByteArray)
+    data class Saved(val label: String, val uri: Uri, val width: Int, val height: Int)
+
+    /** One capture attempt, always reported to the UI verbatim. */
+    data class Attempt(val label: String, val verdict: String)
 
     fun status(): Snapshot {
         val running = try { Shizuku.pingBinder() } catch (t: Throwable) { false }
         val granted = try {
             running && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
         } catch (t: Throwable) { false }
-        return Snapshot(running, granted, if (granted) displayLines().size else 0)
+        return Snapshot(running, granted, if (granted) displays().size else 0)
     }
 
     /** The Shizuku service binder (shell-uid remote). Every call can throw RemoteException. */
@@ -78,23 +80,34 @@ object CaptureEngine {
         null
     }
 
+    data class DisplayInfo(val stableId: Long, val label: String, val isPrimary: Boolean)
+
     /**
-     * Stable display ids from SurfaceFlinger, one line per display, e.g.
-     * `Display 4630947093241269891 (HWC display 0): port=131 pnpId=QCM ...`.
-     * Virtual displays (the AA car screen) appear here too while connected.
+     * Every display SurfaceFlinger knows about, e.g.
+     * `Display 4630947093241269891 (HWC display 0): port=131 ...`.
+     * The built-in screen is the "(HWC display 0)" entry; virtual displays
+     * (the AA car screen) appear here while connected.
      */
-    fun displayLines(): List<String> =
+    fun displays(): List<DisplayInfo> =
         runShell("dumpsys SurfaceFlinger --display-id").orEmpty()
             .lines()
             .filter { it.startsWith("Display ") }
+            .mapNotNull { line ->
+                val m = Regex("Display (\\d+) \\(([^)]*)\\)").find(line) ?: return@mapNotNull null
+                val label = m.groupValues[2].trim().ifEmpty { "?" }
+                DisplayInfo(m.groupValues[1].toLong(), label, label.contains("HWC display 0"))
+            }
+
+    /** screencap one display by its 64-bit stable id. */
+    private fun captureDisplay(stableId: Long): ByteArray? =
+        execBytes(arrayOf("screencap", "-d", stableId.toString(), "-p"))
 
     private fun isPng(b: ByteArray): Boolean = b.size > 1000 &&
         b[0] == 0x89.toByte() && b[1] == 'P'.code.toByte() &&
         b[2] == 'N'.code.toByte() && b[3] == 'G'.code.toByte()
 
-    /** Reject garbage captures: must decode, be screen-sized and not pure black. */
-    private fun plausible(bm: Bitmap): Boolean {
-        if (bm.width < 600 || bm.height < 240) return false
+    /** Returns null when usable, otherwise the fraction of lit pixels (0.0 = all black). */
+    private fun blackFraction(bm: Bitmap): Double {
         val w = 64
         val h = (64.0 * bm.height / bm.width).toInt().coerceIn(8, 128)
         val small = Bitmap.createScaledBitmap(bm, w, h, true)
@@ -105,61 +118,90 @@ object CaptureEngine {
             val lum = (c shr 16 and 0xFF) + (c shr 8 and 0xFF) + (c and 0xFF)
             if (lum > 30) lit++
         }
-        return lit > px.size / 100 // >1% lit pixels rejects the all-black failed frame
+        return 1.0 - lit.toDouble() / px.size
     }
 
     /**
-     * One pass: `screencap -a` writes one PNG per active display into
-     * /data/local/tmp/aashot, we cat each back over Shizuku, then clean up.
-     * Returns (filename, png bytes) pairs; the filename suffix identifies the
-     * display (e.g. shot_4630947093241269891.png).
+     * Capture every display once, report each verdict, and save the first
+     * acceptable car-screen image (landscape, decoded, not near-black).
      */
-    fun bulkCapture(): List<Pair<String, ByteArray>> {
-        runShell("rm -rf $TMP_DIR && mkdir -p $TMP_DIR")
-        runShell("screencap -a $TMP_DIR/shot.png")
-        val listing = runShell("ls $TMP_DIR").orEmpty()
-        val shots = mutableListOf<Pair<String, ByteArray>>()
-        for (line in listing.lines()) {
-            val name = line.trim()
-            if (!name.endsWith(".png")) continue
-            val png = execBytes(arrayOf("cat", "$TMP_DIR/$name")) ?: continue
-            if (isPng(png)) shots += name to png
+    fun captureAndSave(context: Context): Pair<Saved?, List<Attempt>> {
+        val attempts = mutableListOf<Attempt>()
+        for (d in displays()) {
+            val png = captureDisplay(d.stableId)
+            if (png == null || !isPng(png)) {
+                attempts += Attempt(d.label, "capture failed (no PNG; screencap refused this display)")
+                Log.i(TAG, "display ${d.stableId} ${d.label}: screencap failed")
+                continue
+            }
+            val bm = BitmapFactory.decodeByteArray(png, 0, png.size)
+            if (bm == null) {
+                attempts += Attempt(d.label, "capture returned garbage (could not decode)")
+                Log.i(TAG, "display ${d.stableId} ${d.label}: decode failed")
+                continue
+            }
+            val black = blackFraction(bm)
+            if (black > 0.99) {
+                attempts += Attempt(d.label, "${bm.width}x${bm.height} but ALL BLACK (secure display?)")
+                Log.i(TAG, "display ${d.stableId} ${d.label}: black ${"%.2f".format(black)}")
+                continue
+            }
+            if (bm.width <= bm.height) {
+                attempts += Attempt(d.label, "${bm.width}x${bm.height} portrait (phone screen, skipped)")
+                Log.i(TAG, "display ${d.stableId} ${d.label}: portrait, skipped")
+                continue
+            }
+            val uri = savePng(context, png, mediaName(d.label))
+            if (uri == null) {
+                attempts += Attempt(d.label, "capture OK but saving to Photos failed")
+                continue
+            }
+            attempts += Attempt(d.label, "SAVED ${bm.width}x${bm.height} to Pictures/AndroidAuto")
+            Log.i(TAG, "display ${d.stableId} ${d.label}: saved ${bm.width}x${bm.height}")
+            return Saved(d.label, uri, bm.width, bm.height) to attempts
         }
-        runShell("rm -rf $TMP_DIR")
-        return shots
+        return null to attempts
     }
 
     /**
-     * Capture the car screen and save it. Skips portrait images (the phone's
-     * own screen); the car screen is always landscape.
+     * Diagnostic: capture every display and save every usable one (portrait
+     * phone-screen shots included, so you can see what each display holds).
      */
-    fun captureAndSave(context: Context): Saved? {
-        for ((name, png) in bulkCapture()) {
-            val bm = BitmapFactory.decodeByteArray(png, 0, png.size) ?: continue
-            if (!plausible(bm)) continue
-            if (bm.width <= bm.height) continue // portrait = the phone's own screen
-            val uri = savePng(context, png, mediaName(name)) ?: return null
-            return Saved(name, uri, bm.width, bm.height, png)
+    fun scanAll(context: Context): Pair<List<Saved>, List<Attempt>> {
+        val saved = mutableListOf<Saved>()
+        val attempts = mutableListOf<Attempt>()
+        for (d in displays()) {
+            val png = captureDisplay(d.stableId)
+            if (png == null || !isPng(png)) {
+                attempts += Attempt(d.label, "capture failed")
+                continue
+            }
+            val bm = BitmapFactory.decodeByteArray(png, 0, png.size)
+            if (bm == null) {
+                attempts += Attempt(d.label, "garbage capture")
+                continue
+            }
+            val black = blackFraction(bm)
+            if (black > 0.99) {
+                attempts += Attempt(d.label, "${bm.width}x${bm.height} ALL BLACK (secure display?)")
+                continue
+            }
+            val uri = savePng(context, png, mediaName(d.label))
+            if (uri == null) {
+                attempts += Attempt(d.label, "save failed")
+                continue
+            }
+            attempts += Attempt(d.label, "${bm.width}x${bm.height} saved")
+            saved += Saved(d.label, uri, bm.width, bm.height)
         }
-        return null
+        return saved to attempts
     }
 
-    /** Diagnostic: capture every active display and save all usable ones. */
-    fun scanAll(context: Context): List<Saved> {
-        val found = mutableListOf<Saved>()
-        for ((name, png) in bulkCapture()) {
-            val bm = BitmapFactory.decodeByteArray(png, 0, png.size) ?: continue
-            if (!plausible(bm)) continue
-            val uri = savePng(context, png, mediaName(name)) ?: continue
-            found += Saved(name, uri, bm.width, bm.height, png)
-        }
-        return found
+    /** Short, sortable file name: AAShot_20261125_153000_(HWC display 0).png style. */
+    private fun mediaName(label: String): String {
+        val safe = label.replace(Regex("[^A-Za-z0-9]+"), "_").trim('_').take(40)
+        return "AAShot_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + "_" + safe
     }
-
-    /** AAShot_20261125_143000_shot_4630947093241269891.png style names. */
-    private fun mediaName(tempFile: String): String =
-        "AAShot_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) +
-            "_" + tempFile.removeSuffix(".png")
 
     fun savePng(context: Context, png: ByteArray, name: String): Uri? {
         val resolver = context.contentResolver

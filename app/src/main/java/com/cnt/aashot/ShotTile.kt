@@ -43,7 +43,7 @@ class ShotTile : TileService() {
         toast("Capturing...")
         Thread {
             val saved = try {
-                CaptureEngine.captureAndSave(applicationContext)
+                CaptureEngine.captureAndSave(applicationContext).first
             } catch (t: Throwable) { null }
             toast(
                 if (saved != null) "Saved to Pictures/AndroidAuto (${saved.label})"

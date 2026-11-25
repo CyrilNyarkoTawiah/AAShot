@@ -1,7 +1,9 @@
 package com.cnt.aashot
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -108,22 +110,22 @@ class MainActivity : ComponentActivity() {
         if (ui.value.busy) return
         ui.value = ui.value.copy(busy = true, msg = "Capturing...")
         exec.execute {
-            val saved = try {
+            val result = try {
                 CaptureEngine.captureAndSave(applicationContext)
-            } catch (t: Throwable) { null }
+            } catch (t: Throwable) {
+                null to listOf(CaptureEngine.Attempt("error", t.message ?: "unknown error"))
+            }
             main.post {
-                val row = saved?.let {
-                    ScanRow(
-                        downscale(BitmapFactory.decodeByteArray(it.png, 0, it.png.size), 720),
-                        it.width.toFloat() / it.height,
-                        "Saved ${it.width}x${it.height} from ${it.label}"
-                    )
+                val (saved, attempts) = result
+                val row = saved?.let { s ->
+                    thumbFromUri(applicationContext, s.uri, 720)?.let { t ->
+                        ScanRow(t, s.width.toFloat() / s.height, "Saved ${s.width}x${s.height} from ${s.label}")
+                    }
                 }
                 ui.value = ui.value.copy(
                     busy = false,
                     last = row,
-                    msg = if (saved != null) "Saved to Pictures/AndroidAuto (${saved.label})"
-                    else "No car screen found. Is Android Auto connected to the car?"
+                    msg = attempts.joinToString("\n") { "[${it.label}] ${it.verdict}" }
                 )
                 refresh()
             }
@@ -132,28 +134,36 @@ class MainActivity : ComponentActivity() {
 
     private fun scan() {
         if (ui.value.busy) return
-        ui.value = ui.value.copy(busy = true, msg = "Scanning displays 0-6 (a few seconds)...")
+        ui.value = ui.value.copy(busy = true, msg = "Capturing every display (a few seconds)...")
         exec.execute {
-            val savedList = try {
+            val result = try {
                 CaptureEngine.scanAll(applicationContext)
-            } catch (t: Throwable) { emptyList<CaptureEngine.Saved>() }
+            } catch (t: Throwable) {
+                emptyList<CaptureEngine.Saved>() to listOf(CaptureEngine.Attempt("error", t.message ?: "unknown error"))
+            }
             main.post {
-                val rows = savedList.map {
-                    ScanRow(
-                        downscale(BitmapFactory.decodeByteArray(it.png, 0, it.png.size), 360),
-                        it.width.toFloat() / it.height,
-                        "Saved ${it.width}x${it.height} from ${it.label}"
-                    )
+                val (savedList, attempts) = result
+                val rows = savedList.mapNotNull { s ->
+                    thumbFromUri(applicationContext, s.uri, 360)?.let { t ->
+                        ScanRow(t, s.width.toFloat() / s.height, "${s.width}x${s.height} from ${s.label}")
+                    }
                 }
                 ui.value = ui.value.copy(
                     busy = false,
                     scans = rows,
-                    msg = if (rows.isEmpty()) "Nothing usable on the connected displays."
-                    else "Scanned ${rows.size} display(s). Keep the car-screen one, delete the rest in Photos."
+                    msg = attempts.joinToString("\n") { "[${it.label}] ${it.verdict}" }
                 )
                 refresh()
             }
         }
+    }
+
+    private fun thumbFromUri(context: Context, uri: Uri, targetW: Int): Bitmap? = try {
+        context.contentResolver.openInputStream(uri)?.use { ins ->
+            BitmapFactory.decodeStream(ins)?.let { downscale(it, targetW) }
+        }
+    } catch (t: Throwable) {
+        null
     }
 
     private fun downscale(bm: Bitmap?, targetW: Int): Bitmap {
@@ -238,7 +248,7 @@ class MainActivity : ComponentActivity() {
                             enabled = !ui.value.busy,
                             onClick = { scan() },
                             modifier = Modifier.fillMaxWidth()
-                        ) { Text("Scan displays 0-6 (diagnostic)") }
+                        ) { Text("Scan every display (diagnostic)") }
                         for (row in ui.value.scans) ShotRow(row)
                     }
 
