@@ -2,11 +2,15 @@ package com.cnt.aashot
 
 import android.content.ContentValues
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
+import moe.shizuku.server.IShizukuService
 import rikka.shizuku.Shizuku
+import rikka.shizuku.ShizukuBinderWrapper
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -30,17 +34,24 @@ object CaptureEngine {
     data class Saved(val displayId: Int, val uri: Uri, val width: Int, val height: Int, val png: ByteArray)
 
     fun status(): Snapshot {
-        val running = try { Shizuku.ping() } catch (t: Throwable) { false }
+        val running = try { Shizuku.pingBinder() } catch (t: Throwable) { false }
         val granted = try {
-            running && Shizuku.checkSelfPermission() == Shizuku.PERMISSION_GRANTED
+            running && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
         } catch (t: Throwable) { false }
         return Snapshot(running, granted, if (granted) findAaDisplayId() else null)
     }
 
+    /** The Shizuku service binder (shell-uid remote). Every call can throw RemoteException. */
+    private fun shizukuService(): IShizukuService? {
+        val binder = Shizuku.getBinder() ?: return null
+        return IShizukuService.Stub.asInterface(ShizukuBinderWrapper(binder))
+    }
+
     /** Run a shell command via Shizuku (shell uid 2000); returns stdout+stderr merged. */
     fun runShell(cmd: String): String? = try {
-        val p = Shizuku.newProcess(arrayOf("sh", "-c", "$cmd 2>&1"), null, null)
-        val out = p.inputStream.readBytes().toString(Charsets.UTF_8)
+        val svc = shizukuService() ?: return null
+        val p = svc.newProcess(arrayOf("sh", "-c", "$cmd 2>&1"), null, null)
+        val out = ParcelFileDescriptor.AutoCloseInputStream(p.inputStream).readBytes().toString(Charsets.UTF_8)
         p.waitFor()
         out.trim().ifEmpty { null }
     } catch (t: Throwable) {
@@ -53,9 +64,12 @@ object CaptureEngine {
      * the stdout read.
      */
     fun capture(displayId: Int): ByteArray? = try {
-        val p = Shizuku.newProcess(arrayOf("screencap", "-d", displayId.toString(), "-p"), null, null)
-        Thread { p.errorStream.readBytes() }.apply { isDaemon = true }.start()
-        val png = p.inputStream.readBytes()
+        val svc = shizukuService() ?: return null
+        val p = svc.newProcess(arrayOf("screencap", "-d", displayId.toString(), "-p"), null, null)
+        Thread {
+            ParcelFileDescriptor.AutoCloseInputStream(p.errorStream).readBytes()
+        }.apply { isDaemon = true }.start()
+        val png = ParcelFileDescriptor.AutoCloseInputStream(p.inputStream).readBytes()
         p.waitFor()
         val isPng = png.size > 1000 &&
             png[0] == 0x89.toByte() && png[1] == 'P'.code.toByte() &&

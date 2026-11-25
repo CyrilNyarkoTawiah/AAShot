@@ -2,6 +2,7 @@ package com.cnt.aashot
 
 import android.app.PendingIntent
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -23,9 +24,9 @@ class ShotTile : TileService() {
     }
 
     override fun onClick() {
-        val running = try { Shizuku.ping() } catch (t: Throwable) { false }
+        val running = try { Shizuku.pingBinder() } catch (t: Throwable) { false }
         val granted = try {
-            running && Shizuku.checkSelfPermission() == Shizuku.PERMISSION_GRANTED
+            running && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
         } catch (t: Throwable) { false }
 
         if (!running) {
@@ -53,10 +54,9 @@ class ShotTile : TileService() {
 
     private fun openApp() {
         val i = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val pi = PendingIntent.getActivity(this, 0, i, PendingIntent.FLAG_IMMUTABLE)
         if (Build.VERSION.SDK_INT >= 34) {
-            startActivityAndCollapse(
-                PendingIntent.getActivity(this, 0, i, PendingIntent.FLAG_IMMUTABLE).intentSender
-            )
+            startActivityAndCollapse(pi)
         } else {
             @Suppress("DEPRECATION")
             startActivityAndCollapse(i)

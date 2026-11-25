@@ -32,6 +32,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -165,6 +166,7 @@ class MainActivity : ComponentActivity() {
     }
 
     @Suppress("FunctionName")
+    @Composable
     private fun App() {
         MaterialTheme(colorScheme = darkColorScheme()) {
             Surface(Modifier.fillMaxSize()) {
@@ -256,6 +258,7 @@ class MainActivity : ComponentActivity() {
     }
 
     @Suppress("FunctionName")
+    @Composable
     private fun StatusLine(ok: Boolean, okText: String, badText: String) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Box(Modifier.size(10.dp).background(if (ok) Color(0xFF4ADE80) else Color(0xFFF87171), RoundedCornerShape(5.dp)))
@@ -264,6 +267,7 @@ class MainActivity : ComponentActivity() {
     }
 
     @Suppress("FunctionName")
+    @Composable
     private fun ShotRow(row: ScanRow) {
         Card {
             Column(Modifier.fillMaxWidth().padding(12.dp)) {

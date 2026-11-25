@@ -47,6 +47,7 @@ dependencies {
 
     // Shizuku: lets the app run screencap with shell privileges (no root)
     implementation(libs.shizuku.api)
+    implementation(libs.shizuku.aidl)   // moe.shizuku.server.IShizukuService (newProcess)
     implementation(libs.shizuku.provider)
 
     testImplementation(libs.junit)
