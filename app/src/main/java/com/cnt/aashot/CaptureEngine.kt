@@ -80,13 +80,17 @@ object CaptureEngine {
         null
     }
 
-    data class DisplayInfo(val stableId: Long, val label: String, val isPrimary: Boolean)
+    data class DisplayInfo(val stableId: String, val label: String, val isPrimary: Boolean)
 
     /**
      * Every display SurfaceFlinger knows about, e.g.
      * `Display 4630947093241269891 (HWC display 0): port=131 ...`.
      * The built-in screen is the "(HWC display 0)" entry; virtual displays
      * (the AA car screen) appear here while connected.
+     * The id is kept as a STRING: stable ids are unsigned 64-bit values that
+     * overflow both Int and signed Long when parsed numerically
+     * (e.g. 11529215046507066639 > Long.MAX_VALUE). screencap accepts the
+     * string form directly.
      */
     fun displays(): List<DisplayInfo> =
         runShell("dumpsys SurfaceFlinger --display-id").orEmpty()
@@ -95,12 +99,12 @@ object CaptureEngine {
             .mapNotNull { line ->
                 val m = Regex("Display (\\d+) \\(([^)]*)\\)").find(line) ?: return@mapNotNull null
                 val label = m.groupValues[2].trim().ifEmpty { "?" }
-                DisplayInfo(m.groupValues[1].toLong(), label, label.contains("HWC display 0"))
+                DisplayInfo(m.groupValues[1], label, label.contains("HWC display 0"))
             }
 
-    /** screencap one display by its 64-bit stable id. */
-    private fun captureDisplay(stableId: Long): ByteArray? =
-        execBytes(arrayOf("screencap", "-d", stableId.toString(), "-p"))
+    /** screencap one display by its stable id (string form of the unsigned 64-bit value). */
+    private fun captureDisplay(stableId: String): ByteArray? =
+        execBytes(arrayOf("screencap", "-d", stableId, "-p"))
 
     private fun isPng(b: ByteArray): Boolean = b.size > 1000 &&
         b[0] == 0x89.toByte() && b[1] == 'P'.code.toByte() &&

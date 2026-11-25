@@ -11,9 +11,23 @@ Shizuku, and saves the PNG to Photos.
 
 ## One-time setup
 
-1. On the phone: Settings > Developer options > enable **Wireless debugging**.
-2. Open **Shizuku** > **Start** (via wireless debugging). It stays running until the phone reboots.
-3. Open **AAShot** > tap **Grant Shizuku permission** > **Allow all the time**.
+1. Open **AAShot** > tap **Grant Shizuku permission** > **Allow all the time** (one time only).
+
+## Starting Shizuku the reliable way (USB, before a drive)
+
+Shizuku servers started over wireless debugging DIE when the car connection tears
+down ADB-over-Wi-Fi (confirmed twice). Start it over USB instead; that server
+survives unplugging until the next phone reboot.
+
+With the phone cabled to the PC (adb on PATH):
+
+```
+adb shell "$(adb shell pm path moe.shizuku.privileged.api | sed s/package://;s/base.apk// | tr -d '\r')lib/arm64/libshizuku.so"
+```
+
+The command prints `shizuku_server pid is ...` and exits; the server keeps running.
+Shizuku started over wireless debugging still works at home, but do the USB start
+before driving.
 
 ## Taking a screenshot in the car
 
@@ -22,21 +36,23 @@ Shizuku, and saves the PNG to Photos.
 3. Two ways to capture:
    - Open **AAShot** > tap **Capture car screen**, or
    - Pull down the Quick Settings panel once and tap the **AAShot capture** tile.
-4. The shot lands in **Google Photos > Pictures/AndroidAuto** (file name
-   `AAShot_<date>_<time>_d<displayId>.png`). It is a phone-only capture: what the
-   car screen shows from AA, without the car's own bezels or climate chrome.
+4. The shot lands in **Google Photos > Pictures/AndroidAuto**. It is a phone-only
+   capture: what the car screen shows from AA, without the car's own bezels or
+   climate chrome.
+5. The app prints a verdict line for every display it tried, e.g.
+   `[Virtual display] SAVED 1280x480 to Pictures/AndroidAuto`.
 
-No PC is needed in the car. adb is only used once, to install the APK.
+No PC is needed in the car.
 
 ## If something fails
 
 | Symptom | Fix |
 |---|---|
-| "Shizuku not running" | Phone rebooted? Re-enable Wireless debugging in Developer options and start Shizuku again. |
+| "Shizuku not running" (double red) | The server died (reboot or wireless teardown). Redo the USB start above, or at home: open Shizuku > Start via Wireless debugging. |
+| App shows red but Shizuku app says running | Reopen AAShot (stale binder after a crash; the server is fine). |
 | "Permission not granted" | Open AAShot, tap Grant. |
-| "No usable display found" | AA is not connected. Check the car screen shows Android Auto, then retry. |
-| Wrong display captured (your phone's own screen) | Tap **Scan displays 0-6**, find the row that shows the car screen, and remember its number; AAShot remembers good ids automatically after the first capture. |
-| Capture black/blank | Let the AA screen fully load, then capture again. |
+| "ALL BLACK (secure display?)" | AA's display is content-protected on this build; send the verdict screenshot for the next approach. |
+| Any other verdict line | Photograph the screen and send it; the line names the exact failure. |
 
 ## Notes
 
