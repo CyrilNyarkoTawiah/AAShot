@@ -22,7 +22,7 @@ survives unplugging until the next phone reboot.
 With the phone cabled to the PC (adb on PATH):
 
 ```
-adb shell "$(adb shell pm path moe.shizuku.privileged.api | sed s/package://;s/base.apk// | tr -d '\r')lib/arm64/libshizuku.so"
+adb shell "$(adb shell pm path moe.shizuku.privileged.api | sed 's/package://;s|base.apk||' | tr -d '\r')lib/arm64/libshizuku.so"
 ```
 
 The command prints `shizuku_server pid is ...` and exits; the server keeps running.
