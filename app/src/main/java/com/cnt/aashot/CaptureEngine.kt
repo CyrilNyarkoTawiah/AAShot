@@ -16,29 +16,33 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Runs screencap with shell privileges (via Shizuku) against the Android Auto
- * virtual display and saves the PNG into Pictures/AndroidAuto.
+ * Captures the Android Auto car screen via Shizuku (shell uid) and saves the
+ * PNG into Pictures/AndroidAuto.
  *
- * Why this works: while wired AA is running, the AA app (gearhead) renders the
- * car screen on a phone-side virtual display and streams it to the head unit.
- * `screencap -d <id> -p` run as shell reads that display directly, and the AA
- * display itself is not FLAG_SECURE (proven with adb proof screenshots on this
- * exact phone/car combo: S23 Ultra, AA 18.1, 2026 Civic).
+ * Build-specific reality (S23 Ultra, One UI / Android 16, verified 25 Nov 2026):
+ * `screencap -d <logical id>` REJECTS ids 0/1/2 ("Display Id '0' is not valid").
+ * This build's -d only accepts 64-bit stable display ids from
+ * `dumpsys SurfaceFlinger --display-id`. So the engine does not guess ids at
+ * all: `screencap -a` captures EVERY active display (physical and virtual) in
+ * one call into /data/local/tmp (shell's own scratch), each file is read back
+ * and validated, and the folder is cleaned up. The car screen is landscape,
+ * the phone screen is portrait, which separates them cleanly.
  */
 object CaptureEngine {
 
     const val FOLDER = "Pictures/AndroidAuto"
+    private const val TMP_DIR = "/data/local/tmp/aashot"
 
-    data class Snapshot(val shizukuRunning: Boolean, val hasPermission: Boolean, val aaDisplayId: Int?)
+    data class Snapshot(val shizukuRunning: Boolean, val hasPermission: Boolean, val displayCount: Int)
 
-    data class Saved(val displayId: Int, val uri: Uri, val width: Int, val height: Int, val png: ByteArray)
+    data class Saved(val label: String, val uri: Uri, val width: Int, val height: Int, val png: ByteArray)
 
     fun status(): Snapshot {
         val running = try { Shizuku.pingBinder() } catch (t: Throwable) { false }
         val granted = try {
             running && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
         } catch (t: Throwable) { false }
-        return Snapshot(running, granted, if (granted) findAaDisplayId() else null)
+        return Snapshot(running, granted, if (granted) displayLines().size else 0)
     }
 
     /** The Shizuku service binder (shell-uid remote). Every call can throw RemoteException. */
@@ -47,61 +51,48 @@ object CaptureEngine {
         return IShizukuService.Stub.asInterface(ShizukuBinderWrapper(binder))
     }
 
-    /** Run a shell command via Shizuku (shell uid 2000); returns stdout+stderr merged. */
+    /**
+     * Run a shell command via Shizuku; returns stdout+stderr merged.
+     * null = the exec itself failed; "" = success with no output.
+     */
     fun runShell(cmd: String): String? = try {
         val svc = shizukuService() ?: return null
         val p = svc.newProcess(arrayOf("sh", "-c", "$cmd 2>&1"), null, null)
         val out = ParcelFileDescriptor.AutoCloseInputStream(p.inputStream).readBytes().toString(Charsets.UTF_8)
         p.waitFor()
-        out.trim().ifEmpty { null }
+        out.trim()
     } catch (t: Throwable) {
         null
     }
 
-    /**
-     * screencap one display to PNG bytes. Always `-p` (raw framebuffer would be
-     * a garbage dump), stderr drained on a side thread so it can never wedge
-     * the stdout read.
-     */
-    fun capture(displayId: Int): ByteArray? = try {
+    /** Exec a command and return raw stdout bytes (stderr drained separately, never merged). */
+    private fun execBytes(argv: Array<String>): ByteArray? = try {
         val svc = shizukuService() ?: return null
-        val p = svc.newProcess(arrayOf("screencap", "-d", displayId.toString(), "-p"), null, null)
-        Thread {
-            ParcelFileDescriptor.AutoCloseInputStream(p.errorStream).readBytes()
-        }.apply { isDaemon = true }.start()
-        val png = ParcelFileDescriptor.AutoCloseInputStream(p.inputStream).readBytes()
+        val p = svc.newProcess(argv, null, null)
+        Thread { ParcelFileDescriptor.AutoCloseInputStream(p.errorStream).readBytes() }
+            .apply { isDaemon = true }.start()
+        val bytes = ParcelFileDescriptor.AutoCloseInputStream(p.inputStream).readBytes()
         p.waitFor()
-        val isPng = png.size > 1000 &&
-            png[0] == 0x89.toByte() && png[1] == 'P'.code.toByte() &&
-            png[2] == 'N'.code.toByte() && png[3] == 'G'.code.toByte()
-        if (isPng) png else null
+        bytes
     } catch (t: Throwable) {
         null
     }
 
     /**
-     * Find the AA virtual display id from `dumpsys display`. Virtual displays
-     * appear as uniqueId="virtual:<ownerPackage>,<ownerUid>,<displayId>".
-     * Falls back to an ownerPackageName hit nearby a display-id token.
+     * Stable display ids from SurfaceFlinger, one line per display, e.g.
+     * `Display 4630947093241269891 (HWC display 0): port=131 pnpId=QCM ...`.
+     * Virtual displays (the AA car screen) appear here too while connected.
      */
-    fun findAaDisplayId(): Int? {
-        val dump = runShell("dumpsys display") ?: return null
-        Regex("virtual:com\\.google\\.android\\.projection\\.gearhead,\\d+,(\\d+)")
-            .findAll(dump)
-            .forEach { return it.groupValues[1].toInt() }
-        val m = Regex("ownerPackageName=com\\.google\\.android\\.projection\\.gearhead").find(dump)
-        if (m != null) {
-            val around = dump.substring(
-                (m.range.first - 600).coerceAtLeast(0),
-                (m.range.last + 600).coerceAtMost(dump.length)
-            )
-            Regex("(?:mDisplayId|displayId)\\s*[=:]\\s*(\\d+)").findAll(around)
-                .forEach { return it.groupValues[1].toInt() }
-        }
-        return null
-    }
+    fun displayLines(): List<String> =
+        runShell("dumpsys SurfaceFlinger --display-id").orEmpty()
+            .lines()
+            .filter { it.startsWith("Display ") }
 
-    /** Reject failed/garbage captures: must decode, be screen-sized and not pure black. */
+    private fun isPng(b: ByteArray): Boolean = b.size > 1000 &&
+        b[0] == 0x89.toByte() && b[1] == 'P'.code.toByte() &&
+        b[2] == 'N'.code.toByte() && b[3] == 'G'.code.toByte()
+
+    /** Reject garbage captures: must decode, be screen-sized and not pure black. */
     private fun plausible(bm: Bitmap): Boolean {
         if (bm.width < 600 || bm.height < 240) return false
         val w = 64
@@ -116,6 +107,59 @@ object CaptureEngine {
         }
         return lit > px.size / 100 // >1% lit pixels rejects the all-black failed frame
     }
+
+    /**
+     * One pass: `screencap -a` writes one PNG per active display into
+     * /data/local/tmp/aashot, we cat each back over Shizuku, then clean up.
+     * Returns (filename, png bytes) pairs; the filename suffix identifies the
+     * display (e.g. shot_4630947093241269891.png).
+     */
+    fun bulkCapture(): List<Pair<String, ByteArray>> {
+        runShell("rm -rf $TMP_DIR && mkdir -p $TMP_DIR")
+        runShell("screencap -a $TMP_DIR/shot.png")
+        val listing = runShell("ls $TMP_DIR").orEmpty()
+        val shots = mutableListOf<Pair<String, ByteArray>>()
+        for (line in listing.lines()) {
+            val name = line.trim()
+            if (!name.endsWith(".png")) continue
+            val png = execBytes(arrayOf("cat", "$TMP_DIR/$name")) ?: continue
+            if (isPng(png)) shots += name to png
+        }
+        runShell("rm -rf $TMP_DIR")
+        return shots
+    }
+
+    /**
+     * Capture the car screen and save it. Skips portrait images (the phone's
+     * own screen); the car screen is always landscape.
+     */
+    fun captureAndSave(context: Context): Saved? {
+        for ((name, png) in bulkCapture()) {
+            val bm = BitmapFactory.decodeByteArray(png, 0, png.size) ?: continue
+            if (!plausible(bm)) continue
+            if (bm.width <= bm.height) continue // portrait = the phone's own screen
+            val uri = savePng(context, png, mediaName(name)) ?: return null
+            return Saved(name, uri, bm.width, bm.height, png)
+        }
+        return null
+    }
+
+    /** Diagnostic: capture every active display and save all usable ones. */
+    fun scanAll(context: Context): List<Saved> {
+        val found = mutableListOf<Saved>()
+        for ((name, png) in bulkCapture()) {
+            val bm = BitmapFactory.decodeByteArray(png, 0, png.size) ?: continue
+            if (!plausible(bm)) continue
+            val uri = savePng(context, png, mediaName(name)) ?: continue
+            found += Saved(name, uri, bm.width, bm.height, png)
+        }
+        return found
+    }
+
+    /** AAShot_20261125_143000_shot_4630947093241269891.png style names. */
+    private fun mediaName(tempFile: String): String =
+        "AAShot_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) +
+            "_" + tempFile.removeSuffix(".png")
 
     fun savePng(context: Context, png: ByteArray, name: String): Uri? {
         val resolver = context.contentResolver
@@ -132,48 +176,4 @@ object CaptureEngine {
         }, null, null)
         return uri
     }
-
-    /**
-     * Capture the car screen and save it. Tries, in order: an explicit id,
-     * the gearhead display from dumpsys, the last id that worked, then a
-     * brute-force sweep of small display ids. Every candidate is validated
-     * before it is saved, so the wrong display never reaches Photos.
-     */
-    fun captureAndSave(context: Context, explicitId: Int? = null): Saved? {
-        val remembered = prefs(context).getInt("display", -1).takeIf { it > 0 }
-        val candidates = buildList {
-            explicitId?.let(::add)
-            findAaDisplayId()?.let(::add)
-            remembered?.let(::add)
-            addAll(listOf(2, 3, 4, 5, 6, 1))
-        }.distinct()
-
-        for (id in candidates) {
-            val png = capture(id) ?: continue
-            val bm = BitmapFactory.decodeByteArray(png, 0, png.size) ?: continue
-            if (!plausible(bm)) continue
-            prefs(context).edit().putInt("display", id).apply()
-            val uri = savePng(context, png, stamp(id)) ?: return null
-            return Saved(id, uri, bm.width, bm.height, png)
-        }
-        return null
-    }
-
-    /** Diagnostic: capture every display 0..maxId and save the usable ones. */
-    fun scanAll(context: Context, maxId: Int = 6): List<Saved> {
-        val found = mutableListOf<Saved>()
-        for (id in 0..maxId) {
-            val png = capture(id) ?: continue
-            val bm = BitmapFactory.decodeByteArray(png, 0, png.size) ?: continue
-            if (!plausible(bm)) continue
-            val uri = savePng(context, png, stamp(id)) ?: continue
-            found += Saved(id, uri, bm.width, bm.height, png)
-        }
-        return found
-    }
-
-    private fun stamp(id: Int): String =
-        "AAShot_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + "_d" + id
-
-    private fun prefs(context: Context) = context.getSharedPreferences("aashot", Context.MODE_PRIVATE)
 }

@@ -46,7 +46,7 @@ class ShotTile : TileService() {
                 CaptureEngine.captureAndSave(applicationContext)
             } catch (t: Throwable) { null }
             toast(
-                if (saved != null) "Saved to Pictures/AndroidAuto (display ${saved.displayId})"
+                if (saved != null) "Saved to Pictures/AndroidAuto (${saved.label})"
                 else "Capture failed: is Android Auto connected?"
             )
         }.start()

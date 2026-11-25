@@ -47,12 +47,12 @@ import java.util.concurrent.Executors
 
 class MainActivity : ComponentActivity() {
 
-    private data class ScanRow(val displayId: Int, val thumb: Bitmap, val ratio: Float, val note: String)
+    private data class ScanRow(val thumb: Bitmap, val ratio: Float, val note: String)
 
     private data class Ui(
         val running: Boolean = false,
         val granted: Boolean = false,
-        val found: Int? = null,
+        val displays: Int = 0,
         val busy: Boolean = false,
         val msg: String? = null,
         val last: ScanRow? = null,
@@ -92,39 +92,38 @@ class MainActivity : ComponentActivity() {
             val snap = try {
                 CaptureEngine.status()
             } catch (t: Throwable) {
-                CaptureEngine.Snapshot(false, false, null)
+                CaptureEngine.Snapshot(false, false, 0)
             }
             main.post {
                 ui.value = ui.value.copy(
                     running = snap.shizukuRunning,
                     granted = snap.hasPermission,
-                    found = snap.aaDisplayId
+                    displays = snap.displayCount
                 )
             }
         }
     }
 
-    private fun capture(explicitId: Int?) {
+    private fun capture() {
         if (ui.value.busy) return
         ui.value = ui.value.copy(busy = true, msg = "Capturing...")
         exec.execute {
             val saved = try {
-                CaptureEngine.captureAndSave(applicationContext, explicitId)
+                CaptureEngine.captureAndSave(applicationContext)
             } catch (t: Throwable) { null }
             main.post {
                 val row = saved?.let {
                     ScanRow(
-                        it.displayId,
                         downscale(BitmapFactory.decodeByteArray(it.png, 0, it.png.size), 720),
                         it.width.toFloat() / it.height,
-                        "Display ${it.displayId}: ${it.width}x${it.height}"
+                        "Saved ${it.width}x${it.height} from ${it.label}"
                     )
                 }
                 ui.value = ui.value.copy(
                     busy = false,
                     last = row,
-                    msg = if (saved != null) "Saved to Pictures/AndroidAuto (display ${saved.displayId})"
-                    else "No usable display found. Is Android Auto connected to the car?"
+                    msg = if (saved != null) "Saved to Pictures/AndroidAuto (${saved.label})"
+                    else "No car screen found. Is Android Auto connected to the car?"
                 )
                 refresh()
             }
@@ -141,17 +140,16 @@ class MainActivity : ComponentActivity() {
             main.post {
                 val rows = savedList.map {
                     ScanRow(
-                        it.displayId,
                         downscale(BitmapFactory.decodeByteArray(it.png, 0, it.png.size), 360),
                         it.width.toFloat() / it.height,
-                        "Display ${it.displayId}: ${it.width}x${it.height} (saved, name ends d${it.displayId})"
+                        "Saved ${it.width}x${it.height} from ${it.label}"
                     )
                 }
                 ui.value = ui.value.copy(
                     busy = false,
                     scans = rows,
-                    msg = if (rows.isEmpty()) "Nothing usable on displays 0-6."
-                    else "Scanned ${rows.joinToString(", ") { "d${it.displayId}" }}. Keep the car-screen one, delete the rest in Photos."
+                    msg = if (rows.isEmpty()) "Nothing usable on the connected displays."
+                    else "Scanned ${rows.size} display(s). Keep the car-screen one, delete the rest in Photos."
                 )
                 refresh()
             }
@@ -202,7 +200,7 @@ class MainActivity : ComponentActivity() {
                                 badText = "Permission not granted"
                             )
                             Text(
-                                "AA display: ${ui.value.found?.toString() ?: "not found (start Android Auto in the car)"}",
+                                "Displays: ${ui.value.displays}" + if (ui.value.displays > 1) " (car screen connected)" else " (phone only; connect Android Auto in the car)",
                                 fontSize = 13.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -217,7 +215,7 @@ class MainActivity : ComponentActivity() {
 
                     Button(
                         enabled = ui.value.granted && !ui.value.busy,
-                        onClick = { capture(null) },
+                        onClick = { capture() },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(56.dp)
@@ -273,7 +271,7 @@ class MainActivity : ComponentActivity() {
             Column(Modifier.fillMaxWidth().padding(12.dp)) {
                 Image(
                     bitmap = row.thumb.asImageBitmap(),
-                    contentDescription = "screenshot of display ${row.displayId}",
+                    contentDescription = "AAShot screenshot: ${row.note}",
                     modifier = Modifier
                         .fillMaxWidth()
                         .aspectRatio(row.ratio)
