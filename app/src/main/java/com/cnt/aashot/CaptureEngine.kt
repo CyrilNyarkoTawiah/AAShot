@@ -126,11 +126,17 @@ object CaptureEngine {
     }
 
     /**
-     * Capture every display once, report each verdict, and save the first
-     * acceptable car-screen image (landscape, decoded, not near-black).
+     * Capture every display once, report each verdict, and save the LARGEST
+     * landscape image. The car exposes several landscape virtual displays
+     * (e.g. a tiny 800x80 AA bottom-bar display and the real car screen), so
+     * "first hit" is wrong — area decides.
      */
     fun captureAndSave(context: Context): Pair<Saved?, List<Attempt>> {
         val attempts = mutableListOf<Attempt>()
+        var bestArea = -1L
+        var bestDisplay: DisplayInfo? = null
+        var bestBm: Bitmap? = null
+        var bestPng: ByteArray? = null
         for (d in displays()) {
             val png = captureDisplay(d.stableId)
             if (png == null || !isPng(png)) {
@@ -155,16 +161,29 @@ object CaptureEngine {
                 Log.i(TAG, "display ${d.stableId} ${d.label}: portrait, skipped")
                 continue
             }
-            val uri = savePng(context, png, mediaName(d.label))
-            if (uri == null) {
-                attempts += Attempt(d.label, "capture OK but saving to Photos failed")
-                continue
+            val area = bm.width.toLong() * bm.height
+            if (area > bestArea) {
+                bestArea = area
+                bestDisplay = d
+                bestBm = bm
+                bestPng = png
+                attempts += Attempt(d.label, "${bm.width}x${bm.height} (best so far)")
+            } else {
+                attempts += Attempt(d.label, "${bm.width}x${bm.height} (smaller than the best)")
             }
-            attempts += Attempt(d.label, "SAVED ${bm.width}x${bm.height} to Pictures/AndroidAuto")
-            Log.i(TAG, "display ${d.stableId} ${d.label}: saved ${bm.width}x${bm.height}")
-            return Saved(d.label, uri, bm.width, bm.height) to attempts
+            Log.i(TAG, "display ${d.stableId} ${d.label}: candidate ${bm.width}x${bm.height}")
         }
-        return null to attempts
+        val d = bestDisplay ?: return null to attempts
+        val bm = bestBm!!
+        val png = bestPng!!
+        val uri = savePng(context, png, mediaName(uiLabel(d)))
+        if (uri == null) {
+            attempts += Attempt(d.label, "capture OK but saving to Photos failed")
+            return null to attempts
+        }
+        attempts += Attempt(d.label, "SAVED ${bm.width}x${bm.height} to Pictures/AndroidAuto")
+        Log.i(TAG, "display ${d.stableId} ${d.label}: saved ${bm.width}x${bm.height}")
+        return Saved(uiLabel(d), uri, bm.width, bm.height) to attempts
     }
 
     /**
@@ -190,16 +209,19 @@ object CaptureEngine {
                 attempts += Attempt(d.label, "${bm.width}x${bm.height} ALL BLACK (secure display?)")
                 continue
             }
-            val uri = savePng(context, png, mediaName(d.label))
+            val uri = savePng(context, png, mediaName(uiLabel(d)))
             if (uri == null) {
                 attempts += Attempt(d.label, "save failed")
                 continue
             }
             attempts += Attempt(d.label, "${bm.width}x${bm.height} saved")
-            saved += Saved(d.label, uri, bm.width, bm.height)
+            saved += Saved(uiLabel(d), uri, bm.width, bm.height)
         }
         return saved to attempts
     }
+
+    /** Distinguishing name: labels repeat ("Virtual display" x3 in the car), so append the id tail. */
+    private fun uiLabel(d: DisplayInfo): String = "${d.label}_${d.stableId.takeLast(4)}"
 
     /** Short, sortable file name: AAShot_20261125_153000_(HWC display 0).png style. */
     private fun mediaName(label: String): String {
