@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
@@ -12,9 +14,11 @@ import android.util.Log
 import moe.shizuku.server.IShizukuService
 import rikka.shizuku.Shizuku
 import rikka.shizuku.ShizukuBinderWrapper
+import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 /**
  * Captures the Android Auto car screen via Shizuku (shell uid) and saves the
@@ -126,17 +130,19 @@ object CaptureEngine {
     }
 
     /**
-     * Capture every display once, report each verdict, and save the LARGEST
-     * landscape image. The car exposes several landscape virtual displays
-     * (e.g. a tiny 800x80 AA bottom-bar display and the real car screen), so
-     * "first hit" is wrong — area decides.
+     * Capture every display once, report each verdict, then save ONE composite
+     * image shaped like the physical car screen: the largest landscape display
+     * (AA main content) on top, plus every wide bar-like strip (AA's own bottom
+     * bar, ~10:1 aspect, e.g. 800x80) stacked underneath and width-normalized.
+     * The car presents the main area and the AA bar as SEPARATE virtual
+     * displays, so stitching is what makes the shot match the full screen.
      */
     fun captureAndSave(context: Context): Pair<Saved?, List<Attempt>> {
         val attempts = mutableListOf<Attempt>()
         var bestArea = -1L
         var bestDisplay: DisplayInfo? = null
         var bestBm: Bitmap? = null
-        var bestPng: ByteArray? = null
+        val strips = mutableListOf<Pair<DisplayInfo, Bitmap>>()
         for (d in displays()) {
             val png = captureDisplay(d.stableId)
             if (png == null || !isPng(png)) {
@@ -161,29 +167,71 @@ object CaptureEngine {
                 Log.i(TAG, "display ${d.stableId} ${d.label}: portrait, skipped")
                 continue
             }
-            val area = bm.width.toLong() * bm.height
-            if (area > bestArea) {
-                bestArea = area
-                bestDisplay = d
-                bestBm = bm
-                bestPng = png
-                attempts += Attempt(d.label, "${bm.width}x${bm.height} (best so far)")
+            val isBar = bm.width >= bm.height * 4
+            if (isBar) {
+                strips += d to bm
+                attempts += Attempt(d.label, "${bm.width}x${bm.height} (AA bar, stitching below)")
+                Log.i(TAG, "display ${d.stableId} ${d.label}: bar ${bm.width}x${bm.height}, will stitch")
             } else {
-                attempts += Attempt(d.label, "${bm.width}x${bm.height} (smaller than the best)")
+                val area = bm.width.toLong() * bm.height
+                if (area > bestArea) {
+                    bestArea = area
+                    bestDisplay = d
+                    bestBm = bm
+                    attempts += Attempt(d.label, "${bm.width}x${bm.height} (main display)")
+                } else {
+                    attempts += Attempt(d.label, "${bm.width}x${bm.height} (smaller than the main display, skipped)")
+                }
+                Log.i(TAG, "display ${d.stableId} ${d.label}: candidate ${bm.width}x${bm.height}")
             }
-            Log.i(TAG, "display ${d.stableId} ${d.label}: candidate ${bm.width}x${bm.height}")
+        }
+        if (bestDisplay == null && strips.isNotEmpty()) {
+            // No main display this session; save the biggest bar alone.
+            val i = strips.indices.maxBy { strips[it].second.width.toLong() * strips[it].second.height }
+            val (d, bm) = strips.removeAt(i)
+            bestDisplay = d
+            bestBm = bm
         }
         val d = bestDisplay ?: return null to attempts
         val bm = bestBm!!
-        val png = bestPng!!
-        val uri = savePng(context, png, mediaName(uiLabel(d)))
+
+        var compW = bm.width
+        var compH = bm.height
+        val scaled = strips.map { (sd, sb) ->
+            val sh = (sb.height.toDouble() * compW / sb.width).roundToInt().coerceAtLeast(1)
+            Triple(sd, Bitmap.createScaledBitmap(sb, compW, sh, true), sh)
+        }
+        compH += scaled.sumOf { it.third }
+        val outPng: ByteArray = if (scaled.isEmpty()) {
+            // Nothing to stitch; keep the raw PNG bytes.
+            captureDisplay(d.stableId) ?: run {
+                val bos = ByteArrayOutputStream()
+                bm.compress(Bitmap.CompressFormat.PNG, 100, bos)
+                bos.toByteArray()
+            }
+        } else {
+            val composite = Bitmap.createBitmap(compW, compH, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(composite)
+            canvas.drawColor(Color.BLACK)
+            canvas.drawBitmap(bm, 0f, 0f, null)
+            var y = bm.height
+            for ((_, sb, _) in scaled) {
+                canvas.drawBitmap(sb, 0f, y.toFloat(), null)
+                y += sb.height
+            }
+            val bos = ByteArrayOutputStream()
+            composite.compress(Bitmap.CompressFormat.PNG, 100, bos)
+            bos.toByteArray()
+        }
+        val uri = savePng(context, outPng, mediaName(uiLabel(d)))
         if (uri == null) {
             attempts += Attempt(d.label, "capture OK but saving to Photos failed")
             return null to attempts
         }
-        attempts += Attempt(d.label, "SAVED ${bm.width}x${bm.height} to Pictures/AndroidAuto")
-        Log.i(TAG, "display ${d.stableId} ${d.label}: saved ${bm.width}x${bm.height}")
-        return Saved(uiLabel(d), uri, bm.width, bm.height) to attempts
+        val note = if (scaled.isEmpty()) "" else " (bar stitched)"
+        attempts += Attempt(d.label, "SAVED ${compW}x${compH}$note to Pictures/AndroidAuto")
+        Log.i(TAG, "display ${d.stableId} ${d.label}: saved ${compW}x${compH}$note")
+        return Saved(uiLabel(d), uri, compW, compH) to attempts
     }
 
     /**
